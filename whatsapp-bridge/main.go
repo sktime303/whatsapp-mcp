@@ -551,24 +551,20 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var fileLength uint64
 	var err error
 
-	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
 	localPath := ""
 
 	// Get media info from the database
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err = messageStore.GetMediaInfo(messageID, chatJID)
-
 	if err != nil {
-		// Try to get basic info if extended info isn't available
-		err = messageStore.db.QueryRow(
-			"SELECT media_type, filename FROM messages WHERE id = ? AND chat_jid = ?",
-			messageID, chatJID,
-		).Scan(&mediaType, &filename)
-
+		var resolvedJID string
+		resolvedJID, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err = messageStore.lookupMediaByMessageID(messageID)
 		if err != nil {
 			return false, "", "", "", fmt.Errorf("failed to find message: %v", err)
 		}
+		chatJID = resolvedJID
 	}
+
+	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
 
 	// Check if this is a media message
 	if mediaType == "" {
