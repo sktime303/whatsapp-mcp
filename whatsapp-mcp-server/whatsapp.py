@@ -3,6 +3,7 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
 import os
+import os
 import os.path
 import requests
 import json
@@ -57,7 +58,7 @@ def validate_group_mentions(message: str, mentions: Optional[List[str]]) -> Tupl
     return cleaned, None
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+WHATSAPP_API_BASE_URL = os.environ.get("WHATSAPP_BRIDGE_URL", "http://localhost:8080").rstrip("/") + "/api"
 
 
 def _normalize_bridge_media_path(path: Optional[str]) -> Optional[str]:
