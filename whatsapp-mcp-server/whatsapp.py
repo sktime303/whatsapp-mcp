@@ -2,6 +2,7 @@ import sqlite3
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
+import os
 import os.path
 import requests
 import json
@@ -57,6 +58,24 @@ def validate_group_mentions(message: str, mentions: Optional[List[str]]) -> Tupl
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+
+
+def _normalize_bridge_media_path(path: Optional[str]) -> Optional[str]:
+    """Map whatsapp-bridge container paths to this process's shared store mount."""
+    if not path:
+        return path
+    store_dir = os.environ.get("WHATSAPP_STORE_DIR", "").strip()
+    if not store_dir:
+        store_dir = os.path.normpath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "whatsapp-bridge", "store")
+        )
+    bridge_prefix = "/bridge/store"
+    if path.startswith(bridge_prefix + "/") or path == bridge_prefix:
+        rel = path[len(bridge_prefix) :].lstrip("/")
+        return os.path.join(store_dir, rel)
+    if path.startswith("store/"):
+        return os.path.join(store_dir, path[len("store/") :])
+    return path
 
 @dataclass
 class Message:
@@ -882,7 +901,7 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
         if response.status_code == 200:
             result = response.json()
             if result.get("success", False):
-                path = result.get("path")
+                path = _normalize_bridge_media_path(result.get("path"))
                 print(f"Media downloaded successfully: {path}")
                 return path
             else:
