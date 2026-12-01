@@ -778,6 +778,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	registerReactionRoutes(client)
+	registerEventRoutes(client)
 
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
