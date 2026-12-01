@@ -681,6 +681,58 @@ def react_message(chat: str, message_id: str, emoji: str, sender: str = "") -> T
         return False, f"Unexpected error: {str(e)}"
 
 
+def create_event(
+    chat: str,
+    name: str,
+    start_time: str,
+    description: str = "",
+    end_time: str = "",
+    location_name: str = "",
+    join_link: str = "",
+    extra_guests_allowed: bool = False,
+) -> Tuple[bool, str]:
+    """Create a WhatsApp Event card in a chat (group or DM)."""
+    try:
+        if not chat:
+            return False, "Chat must be provided"
+        if not name:
+            return False, "Event name must be provided"
+        if not start_time:
+            return False, "start_time must be provided (RFC3339 or unix seconds)"
+
+        url = f"{WHATSAPP_API_BASE_URL}/create-event"
+        payload = {
+            "chat": chat,
+            "name": name,
+            "start_time": start_time,
+            "extra_guests_allowed": bool(extra_guests_allowed),
+        }
+        if description:
+            payload["description"] = description
+        if end_time:
+            payload["end_time"] = end_time
+        if location_name:
+            payload["location_name"] = location_name
+        if join_link:
+            payload["join_link"] = join_link
+
+        response = requests.post(url, json=payload)
+        if response.status_code == 200:
+            result = response.json()
+            msg = result.get("message", "Unknown response")
+            mid = result.get("message_id") or ""
+            if mid:
+                msg = f"{msg} (id:{mid})"
+            return result.get("success", False), msg
+        return False, f"Error: HTTP {response.status_code} - {response.text}"
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}"
+    except json.JSONDecodeError:
+        return False, f"Error parsing response: {response.text}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+
 def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
     try:
         # Validate input

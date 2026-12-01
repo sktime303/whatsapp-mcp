@@ -11,6 +11,7 @@ from whatsapp import (
     get_message_context as whatsapp_get_message_context,
     send_message as whatsapp_send_message,
     react_message as whatsapp_react_message,
+    create_event as whatsapp_create_event,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
     download_media as whatsapp_download_media
@@ -183,6 +184,48 @@ def send_message(
         "success": success,
         "message": status_message
     }
+
+@mcp.tool()
+def create_event(
+    chat: str,
+    name: str,
+    start_time: str,
+    description: str = "",
+    end_time: str = "",
+    location_name: str = "",
+    join_link: str = "",
+    extra_guests_allowed: bool = False,
+) -> Dict[str, Any]:
+    """Create a native WhatsApp Event in a chat (RSVP card members can respond to).
+
+    Args:
+        chat: Chat JID or phone (group @g.us JID or contact phone with country code, no +)
+        name: Event title
+        start_time: RFC3339 timestamp (preferred, e.g. 2026-10-21T18:00:00+05:30) or unix seconds
+        description: Optional details shown on the event
+        end_time: Optional end (same formats as start_time)
+        location_name: Optional place name
+        join_link: Optional URL (call/meet link)
+        extra_guests_allowed: Whether invitees may bring extras
+
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, status_message = whatsapp_create_event(
+        chat,
+        name,
+        start_time,
+        description,
+        end_time,
+        location_name,
+        join_link,
+        extra_guests_allowed,
+    )
+    return {
+        "success": success,
+        "message": status_message,
+    }
+
 
 @mcp.tool()
 def react_message(
