@@ -5,7 +5,55 @@ from typing import Optional, List, Tuple
 import os.path
 import requests
 import json
+import re
 import audio
+
+
+_MENTION_PHONE_MIN = 10
+_MENTION_PHONE_MAX = 13
+
+
+def _normalize_mention_phone(raw: str) -> str:
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) == 10:
+        digits = "91" + digits
+    return digits
+
+
+def _message_has_mention_token(message: str, phone: str, raw: str) -> bool:
+    raw = (raw or "").strip().lstrip("@")
+    if f"@{phone}" in message:
+        return True
+    if raw and f"@{raw}" in message:
+        return True
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) == 10 and f"@{digits}" in message:
+        return True
+    return False
+
+
+def validate_group_mentions(message: str, mentions: Optional[List[str]]) -> Tuple[Optional[List[str]], Optional[str]]:
+    if not mentions:
+        return None, None
+    cleaned: List[str] = []
+    for raw in mentions:
+        item = str(raw or "").strip().lstrip("@")
+        if not item:
+            continue
+        lower = item.lower()
+        if "@" in item or lower.endswith("@lid") or "@lid" in lower:
+            return None, f"mentions must be E.164 phone numbers, not LID/JID: {raw!r}"
+        phone = _normalize_mention_phone(item)
+        if not phone or len(phone) < _MENTION_PHONE_MIN:
+            return None, f"mention phone too short: {raw!r}"
+        if len(phone) > _MENTION_PHONE_MAX:
+            return None, f"mention looks like WhatsApp LID — use E.164 phone digits: {raw!r}"
+        if not _message_has_mention_token(message, phone, item):
+            return None, f"message text must include @{phone} for mention {raw!r}"
+        cleaned.append(phone)
+    if not cleaned:
+        return None, None
+    return cleaned, None
 
 MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
 WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
@@ -633,9 +681,12 @@ def send_message(recipient: str, message: str, mentions: Optional[List[str]] = N
             "recipient": recipient,
             "message": message,
         }
-        if mentions:
-            payload["mentions"] = [item for item in mentions if str(item or "").strip()]
-        
+        validated_mentions, mention_err = validate_group_mentions(message, mentions)
+        if mention_err:
+            return False, mention_err
+        if validated_mentions:
+            payload["mentions"] = validated_mentions
+
         response = requests.post(url, json=payload)
         
         # Check if the request was successful

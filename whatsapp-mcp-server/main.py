@@ -10,6 +10,7 @@ from whatsapp import (
     get_last_interaction as whatsapp_get_last_interaction,
     get_message_context as whatsapp_get_message_context,
     send_message as whatsapp_send_message,
+    validate_group_mentions,
     react_message as whatsapp_react_message,
     create_event as whatsapp_create_event,
     send_file as whatsapp_send_file,
@@ -168,7 +169,7 @@ def send_message(
         recipient: The recipient - either a phone number with country code but no + or other symbols,
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         message: The message text to send. For group @mentions, include @E.164 in the text (people see the contact name, not the number).
-        mentions: Optional E.164 phone list for group @mentions (not LID). Example: ["919100953160"]
+        mentions: Optional E.164 phone list for group @mentions (not LID). Text must include @phone; people see the contact name. Example: ["919100953160"]
     
     Returns:
         A dictionary containing success status and a status message
@@ -180,8 +181,15 @@ def send_message(
             "message": "Recipient must be provided"
         }
     
+    validated_mentions, mention_err = validate_group_mentions(message, mentions)
+    if mention_err:
+        return {
+            "success": False,
+            "message": mention_err,
+        }
+
     # Call the whatsapp_send_message function with the unified recipient parameter
-    success, status_message = whatsapp_send_message(recipient, message, mentions)
+    success, status_message = whatsapp_send_message(recipient, message, validated_mentions)
     return {
         "success": success,
         "message": status_message
