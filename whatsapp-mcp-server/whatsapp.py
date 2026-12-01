@@ -650,6 +650,37 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
 
+def react_message(chat: str, message_id: str, emoji: str, sender: str = "") -> Tuple[bool, str]:
+    try:
+        if not chat:
+            return False, "Chat must be provided"
+        if not message_id:
+            return False, "Message ID must be provided"
+        if not emoji:
+            return False, "Emoji must be provided"
+
+        url = f"{WHATSAPP_API_BASE_URL}/react"
+        payload = {
+            "chat": chat,
+            "message_id": message_id,
+            "emoji": emoji,
+        }
+        if sender:
+            payload["sender"] = sender
+
+        response = requests.post(url, json=payload)
+        if response.status_code == 200:
+            result = response.json()
+            return result.get("success", False), result.get("message", "Unknown response")
+        return False, f"Error: HTTP {response.status_code} - {response.text}"
+    except requests.RequestException as e:
+        return False, f"Request error: {str(e)}"
+    except json.JSONDecodeError:
+        return False, f"Error parsing response: {response.text}"
+    except Exception as e:
+        return False, f"Unexpected error: {str(e)}"
+
+
 def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
     try:
         # Validate input

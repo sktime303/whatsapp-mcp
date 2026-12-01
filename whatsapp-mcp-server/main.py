@@ -10,6 +10,7 @@ from whatsapp import (
     get_last_interaction as whatsapp_get_last_interaction,
     get_message_context as whatsapp_get_message_context,
     send_message as whatsapp_send_message,
+    react_message as whatsapp_react_message,
     send_file as whatsapp_send_file,
     send_audio_message as whatsapp_audio_voice_message,
     download_media as whatsapp_download_media
@@ -182,6 +183,31 @@ def send_message(
         "success": success,
         "message": status_message
     }
+
+@mcp.tool()
+def react_message(
+    chat: str,
+    message_id: str,
+    emoji: str,
+    sender: str = "",
+) -> Dict[str, Any]:
+    """React to a WhatsApp message with an emoji.
+
+    Args:
+        chat: Chat JID or phone (group @g.us JID or contact phone with country code, no +)
+        message_id: Target message ID (inbound turns include id:… in the prefix)
+        emoji: Reaction emoji (e.g. ❤️, 👍, 🎉)
+        sender: Message author phone or JID — required for group chats; omit for DMs
+
+    Returns:
+        A dictionary containing success status and a status message
+    """
+    success, status_message = whatsapp_react_message(chat, message_id, emoji, sender)
+    return {
+        "success": success,
+        "message": status_message,
+    }
+
 
 @mcp.tool()
 def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
