@@ -1,0 +1,264 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+)
+
+type inboundWebhookPayload struct {
+	MessageID         string   `json:"message_id"`
+	ChatJID           string   `json:"chat_jid"`
+	ChatName          string   `json:"chat_name"`
+	IsGroup           bool     `json:"is_group"`
+	SenderPhone       string   `json:"sender_phone"`
+	SenderName        string   `json:"sender_name"`
+	Text              string   `json:"text"`
+	MediaType         string   `json:"media_type,omitempty"`
+	Timestamp         string   `json:"timestamp"`
+	QuotedMessageID   string   `json:"quoted_message_id,omitempty"`
+	QuotedMessageText string   `json:"quoted_message_text,omitempty"`
+	QuotedSenderPhone string   `json:"quoted_sender_phone,omitempty"`
+	MentionedPhones   []string `json:"mentioned_phones,omitempty"`
+	MentionsSelf      bool     `json:"mentions_self,omitempty"`
+}
+
+func ownAccountKeys(client *whatsmeow.Client) map[string]struct{} {
+	keys := map[string]struct{}{}
+	add := func(jid types.JID) {
+		if jid.IsEmpty() {
+			return
+		}
+		bare := jid.ToNonAD()
+		keys[bare.String()] = struct{}{}
+		if bare.User == "" {
+			return
+		}
+		keys[bare.User] = struct{}{}
+		if bare.Server == types.DefaultUserServer {
+			if phone := normalizePhoneUser(bare.User); phone != "" {
+				keys[phone] = struct{}{}
+			}
+		}
+	}
+	if client == nil || client.Store == nil {
+		return keys
+	}
+	if client.Store.ID != nil {
+		add(*client.Store.ID)
+	}
+	add(client.Store.GetLID())
+	return keys
+}
+
+func inboundMentions(client *whatsmeow.Client, msg *waProto.Message) (phones []string, mentionsSelf bool) {
+	ctx := messageContextInfo(msg)
+	if ctx == nil || len(ctx.GetMentionedJID()) == 0 {
+		return nil, false
+	}
+	own := ownAccountKeys(client)
+	seen := map[string]struct{}{}
+	for _, mentioned := range ctx.GetMentionedJID() {
+		jid, err := types.ParseJID(mentioned)
+		if err != nil {
+			continue
+		}
+		bare := jid.ToNonAD()
+		if _, ok := own[mentioned]; ok {
+			mentionsSelf = true
+		}
+		if _, ok := own[bare.String()]; ok {
+			mentionsSelf = true
+		}
+		if _, ok := own[bare.User]; ok {
+			mentionsSelf = true
+		}
+		phone := jidUserToMentionPhone(client, jid)
+		if phone == "" {
+			continue
+		}
+		if bare.Server != types.DefaultUserServer && mentionDigitsLookLikeLID(phone) {
+			continue
+		}
+		phone = normalizePhoneUser(phone)
+		if phone == "" {
+			continue
+		}
+		if _, ok := own[phone]; ok {
+			mentionsSelf = true
+		}
+		if _, dup := seen[phone]; dup {
+			continue
+		}
+		seen[phone] = struct{}{}
+		phones = append(phones, phone)
+	}
+	return phones, mentionsSelf
+}
+
+func resolveSenderPhone(client *whatsmeow.Client, msg *events.Message) string {
+	sender := msg.Info.Sender
+	if sender.Server == types.DefaultUserServer {
+		return sender.User
+	}
+	if !msg.Info.SenderAlt.IsEmpty() && msg.Info.SenderAlt.Server == types.DefaultUserServer {
+		return msg.Info.SenderAlt.User
+	}
+	if client != nil && client.Store != nil && client.Store.LIDs != nil {
+		if pn, err := client.Store.LIDs.GetPNForLID(context.Background(), sender); err == nil && !pn.IsEmpty() {
+			return pn.User
+		}
+	}
+	return sender.User
+}
+
+func participantPhone(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	jid, err := types.ParseJID(raw)
+	if err != nil {
+		return ""
+	}
+	return jid.User
+}
+
+func truncateQuotedText(text string, max int) string {
+	text = strings.TrimSpace(text)
+	if max <= 0 || len(text) <= max {
+		return text
+	}
+	return text[:max] + "…"
+}
+
+func messageContextInfo(msg *waProto.Message) *waProto.ContextInfo {
+	if msg == nil {
+		return nil
+	}
+	if m := msg.GetExtendedTextMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	if m := msg.GetImageMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	if m := msg.GetVideoMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	if m := msg.GetAudioMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	if m := msg.GetDocumentMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	if m := msg.GetStickerMessage(); m != nil {
+		return m.GetContextInfo()
+	}
+	return nil
+}
+
+func quotedMessagePreview(quoted *waProto.Message) string {
+	if quoted == nil {
+		return ""
+	}
+	text := extractTextContent(quoted)
+	if text != "" {
+		return truncateQuotedText(text, 500)
+	}
+	mediaType, _, _, _, _, _, _ := extractMediaInfo(quoted)
+	if mediaType != "" {
+		return "[" + mediaType + "]"
+	}
+	return ""
+}
+
+func extractQuotedReply(msg *waProto.Message) (messageID, preview, senderPhone string) {
+	ctxInfo := messageContextInfo(msg)
+	if ctxInfo == nil {
+		return "", "", ""
+	}
+	messageID = strings.TrimSpace(ctxInfo.GetStanzaID())
+	if messageID == "" {
+		return "", "", ""
+	}
+	return messageID, quotedMessagePreview(ctxInfo.GetQuotedMessage()), participantPhone(ctxInfo.GetParticipant())
+}
+
+func postInboundWebhook(client *whatsmeow.Client, msg *events.Message, chatJID, chatName, text, mediaType string) {
+	url := strings.TrimSpace(os.Getenv("WHATSAPP_INBOUND_WEBHOOK_URL"))
+	if url == "" {
+		return
+	}
+	if msg.Info.IsFromMe {
+		return
+	}
+	if strings.TrimSpace(text) == "" && strings.TrimSpace(mediaType) == "" {
+		return
+	}
+
+	text = normalizeInboundMentionText(client, msg.Message, text)
+
+	senderPhone := resolveSenderPhone(client, msg)
+	senderName := strings.TrimSpace(msg.Info.PushName)
+	if senderName == "" || senderName == "-" {
+		senderName = chatName
+	}
+
+	quotedID, quotedText, quotedSender := extractQuotedReply(msg.Message)
+	mentionedPhones, mentionsSelf := inboundMentions(client, msg.Message)
+
+	isGroup := strings.HasSuffix(chatJID, "@g.us")
+	payload := inboundWebhookPayload{
+		MessageID:         msg.Info.ID,
+		ChatJID:           chatJID,
+		ChatName:          chatName,
+		IsGroup:           isGroup,
+		SenderPhone:       senderPhone,
+		SenderName:        senderName,
+		Text:              text,
+		MediaType:         mediaType,
+		Timestamp:         msg.Info.Timestamp.UTC().Format(time.RFC3339),
+		QuotedMessageID:   quotedID,
+		QuotedMessageText: quotedText,
+		QuotedSenderPhone: quotedSender,
+		MentionedPhones:   mentionedPhones,
+		MentionsSelf:      mentionsSelf,
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key := strings.TrimSpace(os.Getenv("HIKARI_INBOUND_WEBHOOK_KEY")); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		fmt.Printf("Inbound webhook error: %v\n", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		respBody, _ := io.ReadAll(resp.Body)
+		fmt.Printf("Inbound webhook failed: %d %s\n", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+}

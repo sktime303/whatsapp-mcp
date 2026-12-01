@@ -467,6 +467,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		} else if content != "" {
 			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
 		}
+		if !msg.Info.IsFromMe {
+			postInboundWebhook(client, msg, chatJID, name, content, mediaType)
+		}
 	}
 }
 
