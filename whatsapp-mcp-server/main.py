@@ -162,6 +162,7 @@ def send_message(
     recipient: str,
     message: str,
     mentions: Optional[List[str]] = None,
+    reply_to: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send a WhatsApp message to a person or group. For group chats use the JID.
 
@@ -170,6 +171,10 @@ def send_message(
                  or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
         message: The message text to send. For group @mentions, include @E.164 in the text (people see the contact name, not the number).
         mentions: Optional E.164 phone list for group @mentions (not LID). Text must include @phone; people see the contact name. Example: ["919100953160"]
+        reply_to: Optional message id to quote, the way tapping reply in the app does. Use it when
+                 answering a specific earlier message; omit it for ordinary replies. Inbound turns
+                 carry the id in the prefix as id:…; for older messages use list_messages. Groups
+                 need the original sender resolved by the bridge, so pass the id and nothing else.
     
     Returns:
         A dictionary containing success status and a status message
@@ -189,7 +194,7 @@ def send_message(
         }
 
     # Call the whatsapp_send_message function with the unified recipient parameter
-    success, status_message = whatsapp_send_message(recipient, message, validated_mentions)
+    success, status_message = whatsapp_send_message(recipient, message, validated_mentions, reply_to)
     return {
         "success": success,
         "message": status_message

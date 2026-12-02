@@ -201,10 +201,13 @@ type SendMessageRequest struct {
 	Message   string   `json:"message"`
 	MediaPath string   `json:"media_path,omitempty"`
 	Mentions  []string `json:"mentions,omitempty"`
+	// ReplyTo quotes a message by its id, the way tapping "reply" in the app does.
+	// Optional: an ordinary message is a plain send.
+	ReplyTo string `json:"reply_to,omitempty"`
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mentions []string, replyTo string, store *MessageStore) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -264,7 +267,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
-			mimeType = "application/octet-stream"
+			mimeType = documentMimeType(fileExt)
 		}
 
 		// Upload media to WhatsApp servers
@@ -331,7 +334,11 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				// FileName is what WhatsApp shows in the chat list and the file header.
+				// Title alone renders as "Untitled" for the recipient, which is the bug
+				// this fixes: a PDF arrived named correctly only after opening it.
+				FileName:      proto.String(filepath.Base(mediaPath)),
+				Title:         proto.String(filepath.Base(mediaPath)),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -348,6 +355,23 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 	}
 
+	// A reply is the same message plus a quoted context. Conversation-only text cannot
+	// carry one, so attachReply promotes it to ExtendedText when needed.
+	if replyTo != "" {
+		participant := ""
+		if store != nil {
+			if sender, err := store.GetSender(replyTo, recipientJID.String()); err == nil {
+				participant = sender
+			}
+		}
+		// In a one-to-one chat the quoted author is the other party; in a group the
+		// lookup above is the only way to know.
+		if participant == "" && recipientJID.Server == types.DefaultUserServer {
+			participant = recipientJID.String()
+		}
+		attachReply(msg, replyTo, participant)
+	}
+
 	// Send message
 	_, err = client.SendMessage(context.Background(), recipientJID, msg)
 
@@ -358,6 +382,85 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	return true, fmt.Sprintf("Message sent to %s", recipient)
 }
 
+// attachReply stamps a quoted-message context onto whatever message was built.
+// A plain Conversation cannot carry a quote, so it is promoted to ExtendedText.
+func attachReply(msg *waProto.Message, quotedID, participant string) {
+	if quotedID == "" {
+		return
+	}
+	ci := &waProto.ContextInfo{StanzaID: proto.String(quotedID)}
+	if participant != "" {
+		ci.Participant = proto.String(participant)
+	}
+	switch {
+	case msg.ExtendedTextMessage != nil:
+		if msg.ExtendedTextMessage.ContextInfo == nil {
+			msg.ExtendedTextMessage.ContextInfo = ci
+			return
+		}
+		msg.ExtendedTextMessage.ContextInfo.StanzaID = ci.StanzaID
+		msg.ExtendedTextMessage.ContextInfo.Participant = ci.Participant
+	case msg.ImageMessage != nil:
+		msg.ImageMessage.ContextInfo = ci
+	case msg.VideoMessage != nil:
+		msg.VideoMessage.ContextInfo = ci
+	case msg.AudioMessage != nil:
+		msg.AudioMessage.ContextInfo = ci
+	case msg.DocumentMessage != nil:
+		msg.DocumentMessage.ContextInfo = ci
+	case msg.Conversation != nil:
+		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{Text: msg.Conversation, ContextInfo: ci}
+		msg.Conversation = nil
+	}
+}
+
+// documentMimeType maps a file extension to the type WhatsApp uses to choose an icon
+// and a preview. application/octet-stream is the fallback, not the default: sending a
+// PDF as octet-stream is part of why it arrived looking like an unnamed blob.
+func documentMimeType(ext string) string {
+	switch ext {
+	case "pdf":
+		return "application/pdf"
+	case "doc":
+		return "application/msword"
+	case "docx":
+		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case "xls":
+		return "application/vnd.ms-excel"
+	case "xlsx":
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	case "ppt":
+		return "application/vnd.ms-powerpoint"
+	case "pptx":
+		return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+	case "csv":
+		return "text/csv"
+	case "txt", "md":
+		return "text/plain"
+	case "json":
+		return "application/json"
+	case "zip":
+		return "application/zip"
+	}
+	return "application/octet-stream"
+}
+
+// mediaTimestamp names a downloaded file. Milliseconds are not decoration: two voice
+// notes sent in the same second used to share a name, and the second download silently
+// overwrote the first.
+func mediaTimestamp() string {
+	now := time.Now()
+	return now.Format("20060102_150405") + fmt.Sprintf("_%03d", now.Nanosecond()/int(time.Millisecond))
+}
+
+// GetSender returns who wrote a message, which a group reply must name so WhatsApp
+// attaches the quote to the right author.
+func (store *MessageStore) GetSender(id, chatJID string) (string, error) {
+	var sender string
+	err := store.db.QueryRow("SELECT sender FROM messages WHERE id = ? AND chat_jid = ?", id, chatJID).Scan(&sender)
+	return sender, err
+}
+
 // Extract media info from a message
 func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
 	if msg == nil {
@@ -366,19 +469,19 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 
 	// Check for image message
 	if img := msg.GetImageMessage(); img != nil {
-		return "image", "image_" + time.Now().Format("20060102_150405") + ".jpg",
+		return "image", "image_" + mediaTimestamp() + ".jpg",
 			mediaURLOrDirectPath(img.GetURL(), img.GetDirectPath()), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
 	}
 
 	// Check for video message
 	if vid := msg.GetVideoMessage(); vid != nil {
-		return "video", "video_" + time.Now().Format("20060102_150405") + ".mp4",
+		return "video", "video_" + mediaTimestamp() + ".mp4",
 			mediaURLOrDirectPath(vid.GetURL(), vid.GetDirectPath()), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
 	}
 
 	// Check for audio message
 	if aud := msg.GetAudioMessage(); aud != nil {
-		return "audio", "audio_" + time.Now().Format("20060102_150405") + ".ogg",
+		return "audio", "audio_" + mediaTimestamp() + ".ogg",
 			mediaURLOrDirectPath(aud.GetURL(), aud.GetDirectPath()), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
 	}
 
@@ -386,7 +489,7 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	if doc := msg.GetDocumentMessage(); doc != nil {
 		filename := doc.GetFileName()
 		if filename == "" {
-			filename = "document_" + time.Now().Format("20060102_150405")
+			filename = "document_" + mediaTimestamp()
 		}
 		return "document", filename,
 			mediaURLOrDirectPath(doc.GetURL(), doc.GetDirectPath()), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
@@ -692,7 +795,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		fmt.Println("Received request to send message", req.Message, req.MediaPath)
 
 		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Mentions)
+		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath, req.Mentions, req.ReplyTo, messageStore)
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
