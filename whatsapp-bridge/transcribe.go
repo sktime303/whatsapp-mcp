@@ -85,6 +85,17 @@ func transcribeAudioBytes(audio []byte, contentType string) (string, error) {
 	return strings.TrimSpace(parsed.Results.Channels[0].Alternatives[0].Transcript), nil
 }
 
+// voiceNoteWebhookText renders the text the inbound webhook sends for a voice
+// note. The receiving API renders it verbatim, so the transcript carries the
+// same marker the stored row gets; without it a spoken message arrives looking
+// like something the sender typed. An empty transcript stays empty.
+func voiceNoteWebhookText(transcript string) string {
+	if transcript == "" {
+		return ""
+	}
+	return transcriptMarker + " " + transcript
+}
+
 // transcribeInboundAudio downloads the voice note from WhatsApp and transcribes
 // it with Deepgram. The caller appends the result to the stored row.
 func transcribeInboundAudio(client *whatsmeow.Client, msg *events.Message) (string, error) {

@@ -597,12 +597,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 					logger.Warnf("Failed to append transcript to %s: %v", msg.Info.ID, aerr)
 				}
 			}
-			postInboundWebhook(client, msg, chatJID, name, transcript, mediaType)
+			postInboundWebhook(client, messageStore, msg, chatJID, name, voiceNoteWebhookText(transcript), mediaType)
 		}()
 		return
 	}
 
-	postInboundWebhook(client, msg, chatJID, name, content, mediaType)
+	postInboundWebhook(client, messageStore, msg, chatJID, name, content, mediaType)
 }
 
 // DownloadMediaRequest represents the request body for the download media API

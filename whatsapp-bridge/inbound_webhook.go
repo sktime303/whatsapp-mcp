@@ -195,7 +195,7 @@ func extractQuotedReply(msg *waProto.Message) (messageID, preview, senderPhone s
 	return messageID, quotedMessagePreview(ctxInfo.GetQuotedMessage()), participantPhone(ctxInfo.GetParticipant())
 }
 
-func postInboundWebhook(client *whatsmeow.Client, msg *events.Message, chatJID, chatName, text, mediaType string) {
+func postInboundWebhook(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, chatJID, chatName, text, mediaType string) {
 	url := strings.TrimSpace(os.Getenv("WHATSAPP_INBOUND_WEBHOOK_URL"))
 	if url == "" {
 		return
@@ -208,6 +208,25 @@ func postInboundWebhook(client *whatsmeow.Client, msg *events.Message, chatJID, 
 	}
 
 	text = normalizeInboundMentionText(client, msg.Message, text)
+
+	// A captioned photo/video/document would otherwise reach the agent as
+	// caption text alone, with media_type set but no file. Download it the
+	// same way the /download endpoint does and name the absolute path in the
+	// text: the store directory is mounted into the agent container at the
+	// same path, so the path is the delivery mechanism. A failed download
+	// must never drop the message — it degrades to a note in the text.
+	switch mediaType {
+	case "image", "video", "document":
+		ok, _, _, absPath, derr := downloadMedia(client, messageStore, msg.Info.ID, chatJID)
+		if ok && derr == nil && absPath != "" {
+			text = strings.TrimSpace(text + "\n[" + mediaType + " attached: " + absPath + "]")
+		} else {
+			if derr != nil {
+				fmt.Printf("Inbound media download failed for %s: %v\n", msg.Info.ID, derr)
+			}
+			text = strings.TrimSpace(text + "\n[" + mediaType + " could not be downloaded]")
+		}
+	}
 
 	senderPhone := resolveSenderPhone(client, msg)
 	senderName := strings.TrimSpace(msg.Info.PushName)
