@@ -172,7 +172,12 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
-// Extract text content from a message
+// Extract text content from a message.
+//
+// Media messages carry their caption in a per-type field, not in
+// Conversation/ExtendedTextMessage, so an image with a caption used to be
+// stored as content="" and the caption was lost. Read the caption from
+// whichever media message is present.
 func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
 		return ""
@@ -185,7 +190,18 @@ func extractTextContent(msg *waProto.Message) string {
 		return extendedText.GetText()
 	}
 
-	// For now, we're ignoring non-text messages
+	// Captions on media messages
+	if img := msg.GetImageMessage(); img != nil {
+		return img.GetCaption()
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		return vid.GetCaption()
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		return doc.GetCaption()
+	}
+
+	// For now, we're ignoring other non-text messages
 	return ""
 }
 
@@ -543,24 +559,50 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	if err != nil {
 		logger.Warnf("Failed to store message: %v", err)
-	} else {
-		// Log message reception
-		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
-		direction := "←"
-		if msg.Info.IsFromMe {
-			direction = "→"
-		}
-
-		// Log based on message type
-		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
-		} else if content != "" {
-			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
-		}
-		if !msg.Info.IsFromMe {
-			postInboundWebhook(client, msg, chatJID, name, content, mediaType)
-		}
+		return
 	}
+
+	// Log message reception
+	timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
+	direction := "←"
+	if msg.Info.IsFromMe {
+		direction = "→"
+	}
+
+	// Log based on message type
+	if mediaType != "" {
+		fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
+	} else if content != "" {
+		fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+	}
+
+	if msg.Info.IsFromMe {
+		return
+	}
+
+	if mediaType == "audio" {
+		// A voice note's meaning is in the audio, and it usually has no caption.
+		// The row is already stored, so the media is addressable; transcribe off
+		// the event loop (a download plus a Deepgram round trip must not stall
+		// every other WhatsApp event), append the text to that same row, then
+		// hand the transcript to the webhook so the agent turn has something to
+		// read.
+		go func() {
+			transcript, terr := transcribeInboundAudio(client, msg)
+			if terr != nil {
+				logger.Warnf("Failed to transcribe voice note %s: %v", msg.Info.ID, terr)
+			}
+			if transcript != "" {
+				if aerr := messageStore.AppendMessageContent(msg.Info.ID, chatJID, transcriptMarker+" "+transcript); aerr != nil {
+					logger.Warnf("Failed to append transcript to %s: %v", msg.Info.ID, aerr)
+				}
+			}
+			postInboundWebhook(client, msg, chatJID, name, transcript, mediaType)
+		}()
+		return
+	}
+
+	postInboundWebhook(client, msg, chatJID, name, content, mediaType)
 }
 
 // DownloadMediaRequest represents the request body for the download media API
