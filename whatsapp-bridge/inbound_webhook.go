@@ -26,12 +26,24 @@ type inboundWebhookPayload struct {
 	SenderName        string   `json:"sender_name"`
 	Text              string   `json:"text"`
 	MediaType         string   `json:"media_type,omitempty"`
+	MediaPath         string   `json:"media_path,omitempty"`
 	Timestamp         string   `json:"timestamp"`
 	QuotedMessageID   string   `json:"quoted_message_id,omitempty"`
 	QuotedMessageText string   `json:"quoted_message_text,omitempty"`
 	QuotedSenderPhone string   `json:"quoted_sender_phone,omitempty"`
 	MentionedPhones   []string `json:"mentioned_phones,omitempty"`
 	MentionsSelf      bool     `json:"mentions_self,omitempty"`
+}
+
+// storeRelativePath names a downloaded file the way the receiver can use it:
+// relative to the store root both containers mount. The absolute path here is
+// the bridge's own (/bridge/store/...), which exists in no other container.
+func storeRelativePath(absPath string) string {
+	const marker = "/store/"
+	if i := strings.Index(absPath, marker); i >= 0 {
+		return absPath[i+len(marker):]
+	}
+	return strings.TrimPrefix(strings.TrimSpace(absPath), "/")
 }
 
 func ownAccountKeys(client *whatsmeow.Client) map[string]struct{} {
@@ -211,15 +223,17 @@ func postInboundWebhook(client *whatsmeow.Client, messageStore *MessageStore, ms
 
 	// A captioned photo/video/document would otherwise reach the agent as
 	// caption text alone, with media_type set but no file. Download it the
-	// same way the /download endpoint does and name the absolute path in the
-	// text: the store directory is mounted into the agent container at the
-	// same path, so the path is the delivery mechanism. A failed download
-	// must never drop the message — it degrades to a note in the text.
+	// same way the /download endpoint does and name the store-relative path in
+	// both the text (a hint the agent can read) and media_path (the field the
+	// receiver resolves against the store it mounts). A failed download must
+	// never drop the message — it degrades to a note in the text.
+	mediaPath := ""
 	switch mediaType {
 	case "image", "video", "document":
 		ok, _, _, absPath, derr := downloadMedia(client, messageStore, msg.Info.ID, chatJID)
 		if ok && derr == nil && absPath != "" {
-			text = strings.TrimSpace(text + "\n[" + mediaType + " attached: " + absPath + "]")
+			mediaPath = storeRelativePath(absPath)
+			text = strings.TrimSpace(text + "\n[" + mediaType + " attached: " + mediaPath + "]")
 		} else {
 			if derr != nil {
 				fmt.Printf("Inbound media download failed for %s: %v\n", msg.Info.ID, derr)
@@ -247,6 +261,7 @@ func postInboundWebhook(client *whatsmeow.Client, messageStore *MessageStore, ms
 		SenderName:        senderName,
 		Text:              text,
 		MediaType:         mediaType,
+		MediaPath:         mediaPath,
 		Timestamp:         msg.Info.Timestamp.UTC().Format(time.RFC3339),
 		QuotedMessageID:   quotedID,
 		QuotedMessageText: quotedText,
