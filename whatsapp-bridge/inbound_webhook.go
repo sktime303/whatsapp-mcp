@@ -31,6 +31,7 @@ type inboundWebhookPayload struct {
 	QuotedMessageID   string   `json:"quoted_message_id,omitempty"`
 	QuotedMessageText string   `json:"quoted_message_text,omitempty"`
 	QuotedSenderPhone string   `json:"quoted_sender_phone,omitempty"`
+	QuotedIsSelf      bool     `json:"quoted_is_self,omitempty"`
 	MentionedPhones   []string `json:"mentioned_phones,omitempty"`
 	MentionsSelf      bool     `json:"mentions_self,omitempty"`
 }
@@ -195,16 +196,84 @@ func quotedMessagePreview(quoted *waProto.Message) string {
 	return ""
 }
 
-func extractQuotedReply(msg *waProto.Message) (messageID, preview, senderPhone string) {
+// jidMatchesOwn reports whether a JID (PN or LID, with or without device) is
+// one of this account's identities.
+func jidMatchesOwn(client *whatsmeow.Client, raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	own := ownAccountKeys(client)
+	if _, ok := own[raw]; ok {
+		return true
+	}
+	if jid, err := types.ParseJID(raw); err == nil {
+		bare := jid.ToNonAD()
+		if _, ok := own[bare.String()]; ok {
+			return true
+		}
+		if _, ok := own[bare.User]; ok {
+			return true
+		}
+		if phone := normalizePhoneUser(bare.User); phone != "" {
+			if _, ok := own[phone]; ok {
+				return true
+			}
+		}
+	}
+	if phone := normalizePhoneUser(raw); phone != "" {
+		if _, ok := own[phone]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// extractQuotedReply reads the message a reply points at: its id, a text
+// preview, who wrote it, and whether it was one of our own messages. The
+// context info carries the quote most of the time; the message store fills in
+// what the phone left out — DM replies carry no Participant, some clients send
+// the stanza id without the quoted body, and messages sent through /api/send
+// are stored with is_from_me so a reply to them is recognisable.
+func extractQuotedReply(client *whatsmeow.Client, store *MessageStore, msg *waProto.Message) (messageID, preview, senderPhone string, isSelf bool) {
 	ctxInfo := messageContextInfo(msg)
 	if ctxInfo == nil {
-		return "", "", ""
+		return "", "", "", false
 	}
 	messageID = strings.TrimSpace(ctxInfo.GetStanzaID())
 	if messageID == "" {
-		return "", "", ""
+		return "", "", "", false
 	}
-	return messageID, quotedMessagePreview(ctxInfo.GetQuotedMessage()), participantPhone(ctxInfo.GetParticipant())
+
+	preview = quotedMessagePreview(ctxInfo.GetQuotedMessage())
+
+	if participant := strings.TrimSpace(ctxInfo.GetParticipant()); participant != "" {
+		isSelf = jidMatchesOwn(client, participant)
+		if jid, err := types.ParseJID(participant); err == nil {
+			senderPhone = jidUserToMentionPhone(client, jid)
+			if senderPhone == "" {
+				senderPhone = jid.User
+			}
+		} else {
+			senderPhone = participantPhone(participant)
+		}
+	}
+
+	if store != nil {
+		if stored, ok := store.LookupMessage(messageID); ok {
+			if preview == "" && strings.TrimSpace(stored.Content) != "" {
+				preview = truncateQuotedText(stored.Content, 500)
+			}
+			if stored.IsFromMe {
+				isSelf = true
+			}
+			if senderPhone == "" && !stored.IsFromMe && strings.TrimSpace(stored.Sender) != "" {
+				senderPhone = normalizePhoneUser(stored.Sender)
+			}
+		}
+	}
+
+	return messageID, preview, senderPhone, isSelf
 }
 
 func postInboundWebhook(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, chatJID, chatName, text, mediaType string) {
@@ -248,7 +317,7 @@ func postInboundWebhook(client *whatsmeow.Client, messageStore *MessageStore, ms
 		senderName = chatName
 	}
 
-	quotedID, quotedText, quotedSender := extractQuotedReply(msg.Message)
+	quotedID, quotedText, quotedSender, quotedIsSelf := extractQuotedReply(client, messageStore, msg.Message)
 	mentionedPhones, mentionsSelf := inboundMentions(client, msg.Message)
 
 	isGroup := strings.HasSuffix(chatJID, "@g.us")
@@ -266,6 +335,7 @@ func postInboundWebhook(client *whatsmeow.Client, messageStore *MessageStore, ms
 		QuotedMessageID:   quotedID,
 		QuotedMessageText: quotedText,
 		QuotedSenderPhone: quotedSender,
+		QuotedIsSelf:      quotedIsSelf,
 		MentionedPhones:   mentionedPhones,
 		MentionsSelf:      mentionsSelf,
 	}

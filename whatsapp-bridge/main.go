@@ -234,6 +234,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	msg := &waProto.Message{}
+	sentMediaType, sentFilename := "", ""
 
 	// Check if we have media to send
 	if mediaPath != "" {
@@ -247,6 +248,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		fileExt := strings.ToLower(mediaPath[strings.LastIndex(mediaPath, ".")+1:])
 		var mediaType whatsmeow.MediaType
 		var mimeType string
+
+		sentFilename = filepath.Base(mediaPath)
 
 		// Handle different media types
 		switch fileExt {
@@ -297,6 +300,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		// Create the appropriate message type based on media type
 		switch mediaType {
 		case whatsmeow.MediaImage:
+			sentMediaType = "image"
 			msg.ImageMessage = &waProto.ImageMessage{
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
@@ -308,6 +312,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileLength:    &resp.FileLength,
 			}
 		case whatsmeow.MediaAudio:
+			sentMediaType = "audio"
 			// Handle ogg audio files
 			var seconds uint32 = 30 // Default fallback
 			var waveform []byte = nil
@@ -338,6 +343,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				Waveform:      waveform,
 			}
 		case whatsmeow.MediaVideo:
+			sentMediaType = "video"
 			msg.VideoMessage = &waProto.VideoMessage{
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
@@ -349,6 +355,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 				FileLength:    &resp.FileLength,
 			}
 		case whatsmeow.MediaDocument:
+			sentMediaType = "document"
 			msg.DocumentMessage = &waProto.DocumentMessage{
 				// FileName is what WhatsApp shows in the chat list and the file header.
 				// Title alone renders as "Untitled" for the recipient, which is the bug
@@ -389,10 +396,30 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
+	}
+
+	// Remember our own message: a reply to it later quotes this id, and without
+	// the row the inbound webhook cannot tell the quoted author is Hikari or
+	// recover the quoted text when the phone does not embed it.
+	if store != nil && resp.ID != "" {
+		chatJID := recipientJID.ToNonAD().String()
+		ts := resp.Timestamp
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+		store.EnsureChat(chatJID, ts)
+		ownSender := ""
+		if client.Store != nil && client.Store.ID != nil {
+			ownSender = client.Store.ID.User
+		}
+		if serr := store.StoreMessage(string(resp.ID), chatJID, ownSender, message, ts, true,
+			sentMediaType, sentFilename, "", nil, nil, nil, 0); serr != nil {
+			fmt.Printf("Failed to store sent message %s: %v\n", resp.ID, serr)
+		}
 	}
 
 	return true, fmt.Sprintf("Message sent to %s", recipient)
@@ -475,6 +502,43 @@ func (store *MessageStore) GetSender(id, chatJID string) (string, error) {
 	var sender string
 	err := store.db.QueryRow("SELECT sender FROM messages WHERE id = ? AND chat_jid = ?", id, chatJID).Scan(&sender)
 	return sender, err
+}
+
+// storedMessage is the slice of a stored message a quoted reply needs.
+type storedMessage struct {
+	Content  string
+	Sender   string
+	IsFromMe bool
+}
+
+// LookupMessage finds a message by id across chats: a reply can quote a
+// message the store indexed under another JID form (PN vs LID).
+func (store *MessageStore) LookupMessage(id string) (storedMessage, bool) {
+	if store == nil || strings.TrimSpace(id) == "" {
+		return storedMessage{}, false
+	}
+	var m storedMessage
+	err := store.db.QueryRow(
+		"SELECT content, sender, is_from_me FROM messages WHERE id = ? ORDER BY timestamp DESC LIMIT 1", id,
+	).Scan(&m.Content, &m.Sender, &m.IsFromMe)
+	if err != nil {
+		return storedMessage{}, false
+	}
+	return m, true
+}
+
+// EnsureChat makes sure a chats row exists for jid (messages has a foreign key)
+// without clobbering the name the inbound path already learned.
+func (store *MessageStore) EnsureChat(jid string, t time.Time) {
+	var name string
+	_ = store.db.QueryRow("SELECT name FROM chats WHERE jid = ?", jid).Scan(&name)
+	if name == "" {
+		name = jid
+	}
+	_, _ = store.db.Exec(
+		"INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?) ON CONFLICT(jid) DO UPDATE SET last_message_time = excluded.last_message_time",
+		jid, name, t,
+	)
 }
 
 // Extract media info from a message
