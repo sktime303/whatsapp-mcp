@@ -3,11 +3,15 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -117,5 +121,36 @@ func TestStoreSentMessageRoundTrip(t *testing.T) {
 	got, ok := store.LookupMessage("SENT2")
 	if !ok || !got.IsFromMe || got.Content != "hello" || got.Sender != "918019634433" {
 		t.Fatalf("lookup: %+v ok=%v", got, ok)
+	}
+}
+
+func TestPostInboundWebhookCarriesReplyContext(t *testing.T) {
+	var got inboundWebhookPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	t.Setenv("WHATSAPP_INBOUND_WEBHOOK_URL", srv.URL)
+
+	store := testMessageStore(t)
+	chat := "919100953160-1562349184@g.us"
+	now := time.Now()
+	store.EnsureChat(chat, now)
+	_ = store.StoreMessage("SENT9", chat, "918019634433", "original line", now, true, "", "", "", nil, nil, nil, 0)
+
+	ev := &events.Message{}
+	ev.Info.ID = "REPLY1"
+	ev.Info.Chat = types.NewJID("919100953160-1562349184", "g.us")
+	ev.Info.Sender = types.NewJID("919977533160", types.DefaultUserServer)
+	ev.Info.Timestamp = now
+	ev.Info.PushName = "Tester"
+	ev.Message = replyMessage("SENT9", "", "198363853131999:5@lid")
+
+	postInboundWebhook(nil, store, ev, chat, "THE FAMILY", "reply body", "")
+
+	if got.MessageID != "REPLY1" || got.QuotedMessageID != "SENT9" || !got.QuotedIsSelf ||
+		got.QuotedMessageText != "original line" {
+		t.Fatalf("payload: %+v", got)
 	}
 }
